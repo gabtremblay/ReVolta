@@ -1418,6 +1418,9 @@ class PrefillLane:
                 hmx8_min_bytes = _hmx8_min_bytes()
                 if hmx8_min_bytes is not None:
                     peer_copy["hmx8_min_bytes"] = hmx8_min_bytes
+                    import vllm.envs as envs
+
+                    peer_copy["hmx8_bits"] = envs.VLLM_SM70_HMX8_CE_BITS
             concurrent_kib = config.peer_copy_concurrent_min_kib
             if concurrent_kib is None:
                 concurrent_kib = _default_concurrent_min_kib(nvlink)

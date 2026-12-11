@@ -152,6 +152,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         pairwise_min_bytes: int | None = None,
         concurrent_min_bytes: int | None = None,
         hmx8_min_bytes: int | None = None,
+        hmx8_bits: int = 8,
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
@@ -181,6 +182,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # whole 64-element blocks; other calls are exact as before. Negative:
         # never.
         self.hmx8_min_bytes = -1 if hmx8_min_bytes is None else hmx8_min_bytes
+        self.hmx8_bits = hmx8_bits
         # world - 2 copy streams for reading the peers at the same time; the
         # native path gets their handles. They only ever carry copies.
         self._side_streams = (
@@ -252,7 +254,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             world,
             self.capacity >> 20,
             "native" if self.native else "Python",
-            f"from {self.hmx8_min_bytes} bytes" if self.hmx8_min_bytes >= 0 else "off",
+            f"from {self.hmx8_min_bytes} bytes, {self.hmx8_bits} bits"
+            if self.hmx8_min_bytes >= 0
+            else "off",
         )
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
@@ -609,6 +613,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -628,6 +633,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -669,6 +675,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -695,6 +702,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -794,6 +802,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
@@ -821,6 +830,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self.pairwise_min_bytes,
                 self.concurrent_min_bytes,
                 self.hmx8_min_bytes,
+                self.hmx8_bits,
                 self._staging,
                 self._side_stream_handles,
                 input_,
