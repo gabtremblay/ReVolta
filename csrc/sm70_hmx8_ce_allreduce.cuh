@@ -1,8 +1,11 @@
 #pragma once
 
 #include <c10/cuda/CUDAException.h>
+#include <c10/util/Exception.h>
+#include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
@@ -63,6 +66,63 @@ constexpr size_t kOffsetAgPixRecv =
     kOffsetAgPxbRecv + kNumEpochs * kMaxQuarterPacketBytes;
 constexpr size_t kWorkspaceTotalBytes =
     kOffsetAgPixRecv + kNumEpochs * (2 * kMaxQuarterPacketBytes);
+
+// CUDA driver stream memory operations: an inter-stage barrier that occupies
+// no SM. The driver entry points are resolved from libcuda.so.1 at run time,
+// so the extension does not link -lcuda.
+struct StreamMemOps {
+  using Wait32Fn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t,
+                                unsigned int);
+  using Write32Fn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t,
+                                 unsigned int);
+  using GetAttrFn = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+  using GetDeviceFn = CUresult (*)(CUdevice*);
+
+  // The wait must also flush remote writes: only then is a peer's packet,
+  // which reached this device before its flag, guaranteed to be visible to
+  // the kernel that follows the wait.
+  static constexpr unsigned int kWaitFlags =
+      CU_STREAM_WAIT_VALUE_GEQ | CU_STREAM_WAIT_VALUE_FLUSH;
+
+  Wait32Fn wait32 = nullptr;
+  Write32Fn write32 = nullptr;
+  bool available = false;
+
+  // Decides the barrier once, before any work is submitted. The memory
+  // operations are used only where the driver exports the current (v2) entry
+  // points, the device reports CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+  // and one write and one flushing wait on `slot` are accepted. Everywhere
+  // else the spin kernels below remain the barrier.
+  static StreamMemOps probe_for_current_device(uint32_t* slot) {
+    StreamMemOps r;
+    void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (lib == nullptr) return r;
+    auto get_attr =
+        reinterpret_cast<GetAttrFn>(dlsym(lib, "cuDeviceGetAttribute"));
+    auto get_device =
+        reinterpret_cast<GetDeviceFn>(dlsym(lib, "cuCtxGetDevice"));
+    r.wait32 = reinterpret_cast<Wait32Fn>(dlsym(lib, "cuStreamWaitValue32_v2"));
+    r.write32 =
+        reinterpret_cast<Write32Fn>(dlsym(lib, "cuStreamWriteValue32_v2"));
+    if (!get_attr || !get_device || !r.wait32 || !r.write32) return r;
+
+    CUdevice dev = 0;
+    int can_flush = 0;
+    if (get_device(&dev) != CUDA_SUCCESS ||
+        get_attr(&can_flush, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+                 dev) != CUDA_SUCCESS ||
+        can_flush == 0) {
+      return r;
+    }
+    const auto addr =
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(slot));
+    r.available = r.write32(nullptr, addr, 0, CU_STREAM_WRITE_VALUE_DEFAULT) ==
+                      CUDA_SUCCESS &&
+                  r.wait32(nullptr, addr, 0, kWaitFlags) == CUDA_SUCCESS;
+    C10_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    return r;
+  }
+};
 
 // Orthonormal 64-point Walsh-Hadamard transform in a 32-thread warp.
 // Lane l holds (e[2*l], e[2*l + 1]). Self-inverse: WHT(WHT(x)) == x.
@@ -307,6 +367,8 @@ class Sm70Hmx8CeAllreduce {
   uint32_t seq_ = 0;
   std::array<char*, 4> peer_bases_{};
   float* local_fp32_accum_ = nullptr;
+  uint32_t* local_seq_slots_ = nullptr;
+  StreamMemOps mem_ops_{};
 
   Sm70Hmx8CeAllreduce(const std::vector<void*>& ipc_ptrs, int rank,
                       const std::vector<int>& pix_order)
@@ -323,12 +385,21 @@ class Sm70Hmx8CeAllreduce {
       C10_CUDA_CHECK(cudaMalloc(
           &local_fp32_accum_, kMaxQuarterBlocks * kBlockElems * sizeof(float)));
     }
+    C10_CUDA_CHECK(
+        cudaMalloc(&local_seq_slots_, kNumEpochs * sizeof(uint32_t)));
+    C10_CUDA_CHECK(
+        cudaMemset(local_seq_slots_, 0, kNumEpochs * sizeof(uint32_t)));
+    mem_ops_ = StreamMemOps::probe_for_current_device(local_seq_slots_);
   }
 
   ~Sm70Hmx8CeAllreduce() {
     if (local_fp32_accum_ != nullptr) {
       cudaFree(local_fp32_accum_);
       local_fp32_accum_ = nullptr;
+    }
+    if (local_seq_slots_ != nullptr) {
+      cudaFree(local_seq_slots_);
+      local_seq_slots_ = nullptr;
     }
   }
 
@@ -359,6 +430,52 @@ class Sm70Hmx8CeAllreduce {
   inline uint32_t* flag_ptr(int peer, int epoch, StageIdx stage) const {
     auto* base = reinterpret_cast<uint32_t*>(peer_bases_[peer] + kOffsetFlags);
     return base + epoch * kNumStages + static_cast<int>(stage);
+  }
+
+  // The sequence number a memory-operation signal copies to the peer.
+  inline void prepare_epoch_seq(cudaStream_t stream, int epoch,
+                                uint32_t seq) const {
+    if (!mem_ops_.available) return;
+    const CUresult rc = mem_ops_.write32(
+        static_cast<CUstream>(stream),
+        static_cast<CUdeviceptr>(
+            reinterpret_cast<uintptr_t>(local_seq_slots_ + epoch)),
+        seq, CU_STREAM_WRITE_VALUE_DEFAULT);
+    TORCH_CHECK(rc == CUDA_SUCCESS,
+                "SM70 H-MX8-CE cuStreamWriteValue32 failed with code ",
+                static_cast<int>(rc));
+  }
+
+  inline void signal_peer(cudaStream_t stream, int peer, int epoch,
+                          StageIdx stage, uint32_t seq) const {
+    if (mem_ops_.available) {
+      // Same Copy-Engine queue as the packet before it, so the flag arrives
+      // after the data (0 SMs).
+      C10_CUDA_CHECK(cudaMemcpyAsync(flag_ptr(peer, epoch, stage),
+                                     local_seq_slots_ + epoch, sizeof(uint32_t),
+                                     cudaMemcpyDeviceToDevice, stream));
+    } else {
+      hmx8_signal_kernel<<<1, 32, 0, stream>>>(flag_ptr(peer, epoch, stage),
+                                               seq);
+    }
+  }
+
+  inline void wait_self(cudaStream_t stream, int epoch, StageIdx stage,
+                        uint32_t seq) const {
+    if (mem_ops_.available) {
+      // Polled by the GPU front end (0 SMs), then flushes remote writes.
+      const CUresult rc = mem_ops_.wait32(
+          static_cast<CUstream>(stream),
+          static_cast<CUdeviceptr>(
+              reinterpret_cast<uintptr_t>(flag_ptr(rank_, epoch, stage))),
+          seq, StreamMemOps::kWaitFlags);
+      TORCH_CHECK(rc == CUDA_SUCCESS,
+                  "SM70 H-MX8-CE cuStreamWaitValue32 failed with code ",
+                  static_cast<int>(rc));
+    } else {
+      hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, stage),
+                                             seq);
+    }
   }
 
   inline char* send_buf() const { return peer_bases_[rank_] + kOffsetSendBuf; }
@@ -392,6 +509,7 @@ class Sm70Hmx8CeAllreduce {
                      size_t chunk_blocks) {
     const uint32_t seq = ++seq_;
     const int epoch = static_cast<int>(seq & 1u);
+    prepare_epoch_seq(stream, epoch, seq);
 
     const size_t h0_len = (chunk_blocks + 1) / 2;
     const size_t h1_len = chunk_blocks - h0_len;
@@ -414,10 +532,8 @@ class Sm70Hmx8CeAllreduce {
                                      packet_bytes(h_len[send_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pix_peer_, epoch, kStageRsPix), seq);
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageRsPix),
-                                           seq);
+    signal_peer(stream, pix_peer_, epoch, kStageRsPix, seq);
+    wait_self(stream, epoch, kStageRsPix, seq);
 
     // Reduce owned half + quantize for Stage 2 AG + decode owned half to out
     if (h_len[own_h] > 0) {
@@ -435,10 +551,8 @@ class Sm70Hmx8CeAllreduce {
                                      send_buf(), packet_bytes(h_len[own_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pix_peer_, epoch, kStageAgPix), seq);
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageAgPix),
-                                           seq);
+    signal_peer(stream, pix_peer_, epoch, kStageAgPix, seq);
+    wait_self(stream, epoch, kStageAgPix, seq);
 
     if (h_len[send_h] > 0) {
       int8_t* pq = nullptr;
@@ -455,6 +569,7 @@ class Sm70Hmx8CeAllreduce {
                      size_t chunk_blocks) {
     const uint32_t seq = ++seq_;
     const int epoch = static_cast<int>(seq & 1u);
+    prepare_epoch_seq(stream, epoch, seq);
 
     const size_t base_q = chunk_blocks / 4;
     const size_t rem_q = chunk_blocks % 4;
@@ -496,10 +611,8 @@ class Sm70Hmx8CeAllreduce {
                                      packet_bytes(h_len[other_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pix_peer_, epoch, kStageRsPix), seq);
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageRsPix),
-                                           seq);
+    signal_peer(stream, pix_peer_, epoch, kStageRsPix, seq);
+    wait_self(stream, epoch, kStageRsPix, seq);
 
     if (h_len[own_h] > 0) {
       split_packet_ptrs(rs_pix_buf(rank_, epoch), h_len[own_h], pq, ps);
@@ -517,10 +630,8 @@ class Sm70Hmx8CeAllreduce {
                                      packet_bytes(q_len[q_send]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pxb_peer_, epoch, kStageRsPxb), seq);
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageRsPxb),
-                                           seq);
+    signal_peer(stream, pxb_peer_, epoch, kStageRsPxb, seq);
+    wait_self(stream, epoch, kStageRsPxb, seq);
 
     if (q_len[q_keep] > 0) {
       split_packet_ptrs(rs_pxb_buf(rank_, epoch), q_len[q_keep], pq, ps);
@@ -537,10 +648,8 @@ class Sm70Hmx8CeAllreduce {
                                      packet_bytes(q_len[q_keep]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pxb_peer_, epoch, kStageAgPxb), seq);
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageAgPxb),
-                                           seq);
+    signal_peer(stream, pxb_peer_, epoch, kStageAgPxb, seq);
+    wait_self(stream, epoch, kStageAgPxb, seq);
 
     // Stage 4: PIX All-Gather (send [q_first, q_second] to pix_peer)
     const char* src_first = keep_first ? send_buf() : ag_pxb_buf(rank_, epoch);
@@ -556,8 +665,7 @@ class Sm70Hmx8CeAllreduce {
                                      src_second, packet_bytes(q_len[q_second]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
-    hmx8_signal_kernel<<<1, 32, 0, stream>>>(
-        flag_ptr(pix_peer_, epoch, kStageAgPix), seq);
+    signal_peer(stream, pix_peer_, epoch, kStageAgPix, seq);
 
     if (q_len[q_send] > 0) {
       split_packet_ptrs(ag_pxb_buf(rank_, epoch), q_len[q_send], pq, ps);
@@ -567,8 +675,7 @@ class Sm70Hmx8CeAllreduce {
                                      static_cast<int>(q_len[q_send]));
     }
 
-    hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageAgPix),
-                                           seq);
+    wait_self(stream, epoch, kStageAgPix, seq);
 
     if (q_len[peer_q_first] > 0) {
       split_packet_ptrs(ag_pix_buf(rank_, epoch, 0), q_len[peer_q_first], pq,
