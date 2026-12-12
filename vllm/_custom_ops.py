@@ -3424,10 +3424,6 @@ def open_mem_handle(mem_handle: torch.Tensor):
     return _custom_ar_op("open_mem_handle")(mem_handle)
 
 
-def close_mem_handle(ptr: int) -> None:
-    _custom_ar_owner_namespace().close_mem_handle(ptr)
-
-
 def free_shared_buffer(ptr: int) -> None:
     _custom_ar_op("free_shared_buffer")(ptr)
 
@@ -3441,7 +3437,6 @@ def supports_sm70_hmx8_ce() -> bool:
             "init_sm70_hmx8_ce",
             "sm70_hmx8_ce_all_reduce",
             "dispose_sm70_hmx8_ce",
-            "close_mem_handle",
         )
     )
 

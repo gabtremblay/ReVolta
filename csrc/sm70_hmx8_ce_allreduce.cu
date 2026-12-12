@@ -42,16 +42,14 @@ fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
 #endif
 }
 
+// Eager only: the caller keeps payloads issued during CUDA graph capture on
+// the other backends (Sm70Hmx8CeCommunicator.should_use).
 void sm70_hmx8_ce_all_reduce(fptr_t handle, torch::Tensor& inp,
                              torch::Tensor& out) {
 #if defined(USE_ROCM)
   TORCH_CHECK(false, "SM70 H-MX8-CE all-reduce is unavailable on ROCm");
 #else
   TORCH_CHECK(handle != 0, "Invalid SM70 H-MX8-CE handle");
-  TORCH_CHECK(inp.is_cuda() && out.is_cuda(),
-              "SM70 H-MX8-CE requires CUDA tensors");
-  TORCH_CHECK(inp.device() == out.device(),
-              "SM70 H-MX8-CE input and output must be on the same device");
   TORCH_CHECK(inp.scalar_type() == at::ScalarType::Half &&
                   out.scalar_type() == at::ScalarType::Half,
               "SM70 H-MX8-CE supports float16 only");
@@ -67,12 +65,6 @@ void sm70_hmx8_ce_all_reduce(fptr_t handle, torch::Tensor& inp,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
-
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  C10_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
-  TORCH_CHECK(capture_status == cudaStreamCaptureStatusNone,
-              "SM70 H-MX8-CE is eager-only and must not run during "
-              "CUDA graph capture");
 
   auto* comm =
       reinterpret_cast<vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce*>(handle);

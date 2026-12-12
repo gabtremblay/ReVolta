@@ -1,41 +1,30 @@
 #pragma once
 
+#include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace vllm {
 namespace sm70_hmx8_ce {
-
-#define HMX8_CUDACHECK(cmd)                                         \
-  do {                                                              \
-    cudaError_t e = cmd;                                            \
-    if (e != cudaSuccess) {                                         \
-      printf("HMX8-CE CUDA error %s:%d '%s'\n", __FILE__, __LINE__, \
-             cudaGetErrorString(e));                                \
-      exit(EXIT_FAILURE);                                           \
-    }                                                               \
-  } while (0)
 
 constexpr int kBlockElems = 64;
 constexpr int kWarpsPerCta = 8;
 constexpr int kThreadsPerCta = kWarpsPerCta * 32;  // 256
 constexpr int kMaxGridBlocks = 320;  // 4 CTAs/SM on GV100 (80 SMs)
 
-// Process arbitrary prefill sizes in 8-MiB FP16 chunks (4,194,304 elements).
-// Keeps total IPC staging VRAM to ~14.44 MiB per GPU while keeping every
-// Copy-Engine P2P DMA >= 1 MiB on large prefill payloads.
-constexpr size_t kMaxChunkBlocks = 131072;  // 65536 * 64 = 4,194,304 FP16 elems
-constexpr size_t kMaxHalfBlocks = (kMaxChunkBlocks + 1) / 2;     // 32768
-constexpr size_t kMaxQuarterBlocks = (kMaxChunkBlocks + 3) / 4;  // 16384
+// Process arbitrary prefill sizes in 16-MiB FP16 chunks (8,388,608 elements).
+// Keeps total IPC staging VRAM to ~28.9 MiB per GPU while keeping every
+// Copy-Engine P2P DMA >= 1 MiB on large prefill payloads. TP4 adds an 8 MiB
+// FP32 accumulator outside the IPC workspace.
+constexpr size_t kMaxChunkBlocks =
+    131072;  // 131072 * 64 = 8,388,608 FP16 elems
+constexpr size_t kMaxHalfBlocks = (kMaxChunkBlocks + 1) / 2;     // 65536
+constexpr size_t kMaxQuarterBlocks = (kMaxChunkBlocks + 3) / 4;  // 32768
 
 constexpr size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -62,7 +51,7 @@ constexpr int kNumEpochs = 2;
 constexpr size_t kFlagsBytes =
     align256(kNumEpochs * kNumStages * sizeof(uint32_t));
 
-// Fixed IPC workspace layout per GPU (~14.44 MiB total):
+// Fixed IPC workspace layout per GPU (~28.9 MiB total):
 constexpr size_t kOffsetFlags = 0;
 constexpr size_t kOffsetSendBuf = kOffsetFlags + kFlagsBytes;
 constexpr size_t kOffsetRsPixRecv = kOffsetSendBuf + kMaxHalfPacketBytes;
@@ -322,43 +311,18 @@ class Sm70Hmx8CeAllreduce {
   Sm70Hmx8CeAllreduce(const std::vector<void*>& ipc_ptrs, int rank,
                       const std::vector<int>& pix_order)
       : rank_(rank), world_size_(static_cast<int>(ipc_ptrs.size())) {
-    if (world_size_ != 2 && world_size_ != 4) {
-      throw std::invalid_argument(
-          "SM70 H-MX8-CE supports world_size 2 or 4 only.");
-    }
-    if (rank_ < 0 || rank_ >= world_size_) {
-      throw std::invalid_argument("Invalid rank for SM70 H-MX8-CE.");
-    }
-    if (static_cast<int>(pix_order.size()) != world_size_) {
-      throw std::invalid_argument("pix_order size must match world_size.");
-    }
+    // Sm70Hmx8CeCommunicator.maybe_create admits TP2 and TP4 only and passes
+    // one mapped pointer per rank and a permutation of the ranks.
     for (int i = 0; i < world_size_; ++i) {
-      if (ipc_ptrs[i] == nullptr) {
-        throw std::invalid_argument(
-            "Null IPC pointer passed to SM70 H-MX8-CE.");
-      }
       peer_bases_[i] = reinterpret_cast<char*>(ipc_ptrs[i]);
+      if (pix_order[i] == rank_) logical_rank_ = i;
     }
-
-    logical_rank_ = -1;
-    for (int i = 0; i < world_size_; ++i) {
-      if (pix_order[i] == rank_) {
-        logical_rank_ = i;
-        break;
-      }
-    }
-    if (logical_rank_ < 0) {
-      throw std::invalid_argument("rank missing from pix_order.");
-    }
-
     pix_peer_ = pix_order[logical_rank_ ^ 1];
     if (world_size_ == 4) {
       pxb_peer_ = pix_order[logical_rank_ ^ 2];
-      HMX8_CUDACHECK(cudaMalloc(
+      C10_CUDA_CHECK(cudaMalloc(
           &local_fp32_accum_, kMaxQuarterBlocks * kBlockElems * sizeof(float)));
     }
-    HMX8_CUDACHECK(
-        cudaMemset(peer_bases_[rank_] + kOffsetFlags, 0, kFlagsBytes));
   }
 
   ~Sm70Hmx8CeAllreduce() {
@@ -370,11 +334,6 @@ class Sm70Hmx8CeAllreduce {
 
   void all_reduce_fp16(cudaStream_t stream, const half* inp, half* out,
                        size_t numel) {
-    if (numel == 0) return;
-    if (numel % kBlockElems != 0) {
-      throw std::invalid_argument(
-          "SM70 H-MX8-CE requires numel to be a multiple of 64.");
-    }
     const size_t total_blocks = numel / kBlockElems;
     for (size_t blk_off = 0; blk_off < total_blocks;
          blk_off += kMaxChunkBlocks) {
@@ -451,7 +410,7 @@ class Sm70Hmx8CeAllreduce {
       hmx8_encode_kernel<<<grid_for_blocks(h_len[send_h]), kThreadsPerCta, 0,
                            stream>>>(inp + h_start[send_h] * kBlockElems, sq,
                                      ss, static_cast<int>(h_len[send_h]));
-      HMX8_CUDACHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
+      C10_CUDA_CHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
                                      packet_bytes(h_len[send_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
@@ -472,7 +431,7 @@ class Sm70Hmx8CeAllreduce {
           out + h_start[own_h] * kBlockElems, static_cast<int>(h_len[own_h]));
 
       // Stage 2: PIX All-Gather
-      HMX8_CUDACHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0),
+      C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0),
                                      send_buf(), packet_bytes(h_len[own_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
@@ -533,7 +492,7 @@ class Sm70Hmx8CeAllreduce {
       hmx8_encode_kernel<<<grid_for_blocks(h_len[other_h]), kThreadsPerCta, 0,
                            stream>>>(inp + h_start[other_h] * kBlockElems, sq,
                                      ss, static_cast<int>(h_len[other_h]));
-      HMX8_CUDACHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
+      C10_CUDA_CHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
                                      packet_bytes(h_len[other_h]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
@@ -554,7 +513,7 @@ class Sm70Hmx8CeAllreduce {
 
     // Stage 2: PXB Reduce-Scatter (0.25M per GPU across inter-switch link)
     if (q_len[q_send] > 0) {
-      HMX8_CUDACHECK(cudaMemcpyAsync(rs_pxb_buf(pxb_peer_, epoch), send_buf(),
+      C10_CUDA_CHECK(cudaMemcpyAsync(rs_pxb_buf(pxb_peer_, epoch), send_buf(),
                                      packet_bytes(q_len[q_send]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
@@ -574,7 +533,7 @@ class Sm70Hmx8CeAllreduce {
 
     // Stage 3: PXB All-Gather (0.25M per GPU across inter-switch link)
     if (q_len[q_keep] > 0) {
-      HMX8_CUDACHECK(cudaMemcpyAsync(ag_pxb_buf(pxb_peer_, epoch), send_buf(),
+      C10_CUDA_CHECK(cudaMemcpyAsync(ag_pxb_buf(pxb_peer_, epoch), send_buf(),
                                      packet_bytes(q_len[q_keep]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
@@ -588,12 +547,12 @@ class Sm70Hmx8CeAllreduce {
     const char* src_second = keep_first ? ag_pxb_buf(rank_, epoch) : send_buf();
 
     if (q_len[q_first] > 0) {
-      HMX8_CUDACHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0), src_first,
+      C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0), src_first,
                                      packet_bytes(q_len[q_first]),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     if (q_len[q_second] > 0) {
-      HMX8_CUDACHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 1),
+      C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 1),
                                      src_second, packet_bytes(q_len[q_second]),
                                      cudaMemcpyDeviceToDevice, stream));
     }

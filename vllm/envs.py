@@ -20,9 +20,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
     VLLM_SM70_HMX8_CE_ALLREDUCE: bool = False
-    VLLM_SM70_HMX8_CE_ALLOW_NVLINK: bool = False
-    VLLM_SM70_HMX8_CE_MIN_BYTES: int | None = None
-    VLLM_SM70_HMX8_CE_PIX_ORDER: str | None = None
+    VLLM_SM70_HMX8_CE_MIN_BYTES: int = 512 * 1024
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
     VLLM_CUTLASS_SRC_DIR: str | None = None
@@ -7777,57 +7775,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
         lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLREDUCE", "0"))),
         description=(
             "Enable the opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 "
-            "prefill all-reduce for PCIe V100 TP2/TP4."
+            "all-reduce for PCIe V100 TP2/TP4. Lossy: eager FP16 payloads of "
+            "at least VLLM_SM70_HMX8_CE_MIN_BYTES travel as 8-bit "
+            "block-scaled packets."
         ),
-        category="configuration",
+        category="experimental",
         declared_default="False",
         effective_default="False",
-        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        automatic_conditions=(),
         acceleration_paths=("SM70 collectives",),
-        user_visible=True,
-    ),
-    "VLLM_SM70_HMX8_CE_ALLOW_NVLINK": env_var(
-        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_ALLOW_NVLINK", "0"))),
-        description=(
-            "Allow SM70 H-MX8-CE all-reduce on NVLink systems (otherwise "
-            "skipped when NVLink is detected)."
-        ),
-        category="configuration",
-        declared_default="False",
-        effective_default="False",
-        automatic_conditions=("Never enabled automatically; opt-in only.",),
-        acceleration_paths=("SM70 collectives",),
-        user_visible=True,
+        user_visible=False,
     ),
     "VLLM_SM70_HMX8_CE_MIN_BYTES": env_var(
-        lambda: (
-            int(v)
-            if (v := os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", "").strip())
-            else None
-        ),
+        lambda: int(os.getenv("VLLM_SM70_HMX8_CE_MIN_BYTES", str(512 * 1024))),
         description=(
             "Minimum FP16 payload size in bytes routed to SM70 H-MX8-CE "
-            "all-reduce (defaults to 2 MiB on PCIe x8 or 4 MiB on x16)."
+            "all-reduce. Smaller payloads keep the other backends."
         ),
-        category="configuration",
-        declared_default="None",
-        effective_default="None",
-        automatic_conditions=("Never enabled automatically; opt-in only.",),
+        category="experimental",
+        declared_default="524288",
+        effective_default="524288",
+        automatic_conditions=(),
         acceleration_paths=("SM70 collectives",),
-        user_visible=True,
-    ),
-    "VLLM_SM70_HMX8_CE_PIX_ORDER": env_var(
-        lambda: os.getenv("VLLM_SM70_HMX8_CE_PIX_ORDER", "").strip() or None,
-        description=(
-            "Comma-separated TP rank permutation overriding NVML PIX-pair "
-            "topology detection for SM70 H-MX8-CE all-reduce."
-        ),
-        category="configuration",
-        declared_default="None",
-        effective_default="None",
-        automatic_conditions=("Never enabled automatically; opt-in only.",),
-        acceleration_paths=("SM70 collectives",),
-        user_visible=True,
+        user_visible=False,
     ),
     "VLLM_SM70_NVLINK_HC": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_NVLINK_HC", "0"))),
@@ -19578,10 +19548,10 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
         "VLLM_SM70_NVLINK_HC",
+        # Routes eager all-reduce payloads only; payloads issued during graph
+        # capture keep the other backends, so no compiled graph changes.
         "VLLM_SM70_HMX8_CE_ALLREDUCE",
-        "VLLM_SM70_HMX8_CE_ALLOW_NVLINK",
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
-        "VLLM_SM70_HMX8_CE_PIX_ORDER",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",
         # Runtime branches inside opaque QSA ops; no traced graph change.

@@ -45,49 +45,6 @@ PROFILE_NOTE = (
 )
 
 NOTES: dict[str, dict[str, str]] = {
-    "VLLM_SM70_HMX8_CE_ALLREDUCE": {
-        "section": "research",
-        "since": "unreleased",
-        "range": "0, 1",
-        "tradeoff": (
-            "Enables opt-in SM70 H-MX8-CE Copy-Engine compressed FP16 prefill "
-            "all-reduce for PCIe V100 TP2/TP4. Compresses payloads to 8-bit "
-            "block-scaled packets (~1.94x wire reduction) with minor FP16 "
-            "quantization noise."
-        ),
-        "metrics": "",
-    },
-    "VLLM_SM70_HMX8_CE_ALLOW_NVLINK": {
-        "section": "research",
-        "since": "unreleased",
-        "range": "0, 1",
-        "tradeoff": (
-            "Allows SM70 H-MX8-CE all-reduce to activate even when NVLink is "
-            "detected; leave at 0 on NVLink systems where uncompressed "
-            "collectives are faster."
-        ),
-        "metrics": "",
-    },
-    "VLLM_SM70_HMX8_CE_MIN_BYTES": {
-        "section": "research",
-        "since": "unreleased",
-        "range": "integer bytes (unset = 2 MiB on PCIe x8, 4 MiB on x16)",
-        "tradeoff": (
-            "Overrides the minimum FP16 payload size routed to SM70 H-MX8-CE; "
-            "smaller payloads stay on custom push all-reduce or NCCL."
-        ),
-        "metrics": "",
-    },
-    "VLLM_SM70_HMX8_CE_PIX_ORDER": {
-        "section": "research",
-        "since": "unreleased",
-        "range": "comma-separated TP rank permutation (e.g. 0,1,2,3)",
-        "tradeoff": (
-            "Overrides NVML PIX-pair topology auto-detection for SM70 H-MX8-CE "
-            "when explicit intra-switch pair ordering is needed."
-        ),
-        "metrics": "",
-    },
     "VLLM_DFLASH_COMPACT_AUX_HIDDEN": dict(
         section="promoted",
         since="1Cat",
@@ -748,6 +705,32 @@ NOTES: dict[str, dict[str, str]] = {
             "Applies only with raw grouped decode, Model Runner V2 and equal "
             "gate/up global scales; other deployments are unchanged. Set 0 to "
             "use the ordinary route."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_HMX8_CE_ALLREDUCE": dict(
+        section="research",
+        since="0.3.1",
+        range="0, 1",
+        tradeoff=(
+            "Sends eager FP16 all-reduce payloads between PCIe V100s (TP2, TP4) as"
+            " 8-bit block-scaled packets: about 1.94x fewer bytes on the link,"
+            " with quantization noise in the result. Routing is decided per"
+            " eager payload, not per phase: with `--enforce-eager` and a low"
+            " `VLLM_SM70_HMX8_CE_MIN_BYTES`, decode payloads are compressed too,"
+            " and decode rows of a mixed batch are quantized with their chunk."
+            " Uses about 29 MiB per GPU, plus 8 MiB on TP4."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_HMX8_CE_MIN_BYTES": dict(
+        section="research",
+        since="0.3.1",
+        range="integer bytes",
+        tradeoff=(
+            "Smallest FP16 payload routed to SM70 H-MX8-CE; smaller payloads keep"
+            " the custom push all-reduce or NCCL. The crossover depends on the"
+            " PCIe link width of the host."
         ),
         metrics="",
     ),
