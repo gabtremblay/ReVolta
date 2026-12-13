@@ -53,14 +53,13 @@ struct BlockCache2Way {
         release();
         if (cache_mib == 0)
             return 0;
-        // Total 4 KiB slots = cache_mib * 256, rounded down to power of two (>= 2).
+        // Exact 2-way set-associative sizing: no power-of-two rounding loss so
+        // arbitrary host-RAM budgets (e.g. 28 GiB = 28672 MiB) use 100% of RAM.
         const uint64_t raw_slots = cache_mib * 256ULL;
         if (raw_slots < 2ULL)
             return 0;
-        size_t slots = 2;
-        while ((slots << 1) <= raw_slots)
-            slots <<= 1;
-        const size_t sets = slots >> 1;
+        const size_t sets = static_cast<size_t>(raw_slots >> 1);
+        const size_t slots = sets << 1;
         const size_t alloc_bytes = slots * static_cast<size_t>(kBlockBytes);
         void* p = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -71,7 +70,7 @@ struct BlockCache2Way {
         blocks = static_cast<uint8_t*>(p);
         bytes = alloc_bytes;
         num_sets = sets;
-        set_mask = sets - 1;
+        set_mask = 0; // unused with fastrange reduction
         tags.assign(slots, kEmptyTag);
         lru.assign(sets, 0u);
         filled = 0;
@@ -81,8 +80,12 @@ struct BlockCache2Way {
     inline bool enabled() const { return blocks != nullptr && num_sets > 0; }
 
     inline size_t set_for(uint64_t lba) const {
-        const uint64_t h = (lba * 0x9e3779b97f4a7c15ULL) >> 32;
-        return static_cast<size_t>((h ^ lba) & set_mask);
+        // SplitMix64 mix + fastrange 128-bit reduction (branchless, exact for any num_sets).
+        uint64_t x = lba + 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x = x ^ (x >> 31);
+        return static_cast<size_t>((static_cast<unsigned __int128>(x) * num_sets) >> 64);
     }
 
     inline const uint8_t* lookup(uint64_t lba) {

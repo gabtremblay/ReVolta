@@ -344,7 +344,7 @@ class MFlashKVPLEStore:
         target_index = int(os.environ.get("VLLM_PLE_MFLASHKV_TARGET_INDEX", "0"))
         qid = int(os.environ.get("VLLM_PLE_MFLASHKV_QID", "1"))
         device_path = os.environ.get("VLLM_PLE_MFLASHKV_DEVICE", "/dev/mflashkv_target")
-        cache_mib = int(os.environ.get("VLLM_PLE_MFLASHKV_CACHE_MIB", "8192"))
+        cache_mib = int(os.environ.get("VLLM_PLE_MFLASHKV_CACHE_MIB", "28672"))
         bridge_lib = os.environ.get("VLLM_MFLASHKV_BRIDGE_LIB") or None
         log_interval = int(os.environ.get("VLLM_PLE_MFLASHKV_LOG_INTERVAL", "2000"))
 
