@@ -49,6 +49,7 @@ class TierStats:
     ram_admissions_rejected: int = 0
     prefetch_hits: int = 0
     h2d_bytes: int = 0
+    d2h_bytes: int = 0
     nvme_bytes: int = 0
     total_prepare_ns: int = 0
     steps: int = 0
@@ -101,6 +102,9 @@ class TieredExpertCache:
         self._use_torch_cuda = bool(
             config.use_cuda and _HAS_TORCH and torch.cuda.is_available()
         )
+        self._direct_vram = bool(
+            self._use_torch_cuda and getattr(store, "supports_direct_vram", False)
+        )
 
         # Tier 0: VRAM slot pool (GPU tensor when CUDA active, else dedicated aligned host buffer)
         if self._use_torch_cuda:
@@ -110,34 +114,59 @@ class TieredExpertCache:
                 device="cuda",
             )
             self._copy_stream = torch.cuda.Stream()
+            self._nvme_stream = torch.cuda.Stream() if self._direct_vram else None
+            self._d2h_stream = torch.cuda.Stream() if self._direct_vram else None
             self._vram_buf = None
             self._vram_np = None
         else:
             self._vram_torch = None
             self._copy_stream = None
+            self._nvme_stream = None
+            self._d2h_stream = None
             self._vram_buf = AlignedBuffer(config.vram_slots * self.slot_bytes)
             self._vram_np = self._vram_buf.aligned_view.reshape(
                 config.vram_slots, self.slot_bytes
             )
 
-        # Tier 1: 4 KiB-aligned host RAM warm cache (also directly O_DIRECT/io_uring DMA-capable)
-        self._ram_buf = (
-            AlignedBuffer(config.ram_slots * self.slot_bytes)
-            if config.ram_slots > 0
-            else None
-        )
-        self._ram_np = (
-            self._ram_buf.aligned_view.reshape(config.ram_slots, self.slot_bytes)
-            if self._ram_buf is not None
-            else None
-        )
+        # Tier 1: Pinned host RAM warm cache.
+        # - Direct MFlashKV-VRAM path uses CUDA pinned memory (~11.5 GB/s PCIe H2D/D2H).
+        # - io_uring O_DIRECT path uses 4 KiB-aligned DMA-capable AlignedBuffer.
+        if self._direct_vram:
+            self._ram_buf = None
+            self._ram_torch = (
+                torch.empty(
+                    (config.ram_slots, self.slot_bytes),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+                if config.ram_slots > 0
+                else None
+            )
+            self._ram_np = self._ram_torch.numpy() if self._ram_torch is not None else None
+            self._staging_slots = 0
+            self._staging_buf = None
+            self._staging_np = None
+        else:
+            self._ram_torch = None
+            self._ram_buf = (
+                AlignedBuffer(config.ram_slots * self.slot_bytes)
+                if config.ram_slots > 0
+                else None
+            )
+            self._ram_np = (
+                self._ram_buf.aligned_view.reshape(config.ram_slots, self.slot_bytes)
+                if self._ram_buf is not None
+                else None
+            )
+            # Reusable 4 KiB-aligned staging ring for cold NVMe reads that bypass RAM admission
+            self._staging_slots = max(1, config.staging_slots)
+            self._staging_buf = AlignedBuffer(self._staging_slots * self.slot_bytes)
+            self._staging_np = self._staging_buf.aligned_view.reshape(
+                self._staging_slots, self.slot_bytes
+            )
 
-        # Reusable 4 KiB-aligned staging ring for cold NVMe reads that bypass RAM admission
-        self._staging_slots = max(1, config.staging_slots)
-        self._staging_buf = AlignedBuffer(self._staging_slots * self.slot_bytes)
-        self._staging_np = self._staging_buf.aligned_view.reshape(
-            self._staging_slots, self.slot_bytes
-        )
+        self._pending_d2h_vram: set[int] = set()
+        self._pending_d2h_ram: set[int] = set()
 
         # Cache directory tables
         self._vram_map: dict[ExpertKey, int] = {}
@@ -161,16 +190,33 @@ class TieredExpertCache:
         self.stats = TierStats()
 
     def _ram_slot_ptr(self, ram_slot: int) -> int:
+        if self._ram_torch is not None:
+            return int(self._ram_torch[ram_slot].data_ptr())
         assert self._ram_buf is not None
         return self._ram_buf.ptr + ram_slot * self.slot_bytes
 
+    def _vram_slot_ptr(self, vram_slot: int) -> int:
+        assert self._vram_torch is not None
+        return int(self._vram_torch[vram_slot].data_ptr())
+
     def _staging_slot_ptr(self, stg_slot: int) -> int:
+        assert self._staging_buf is not None
         return self._staging_buf.ptr + stg_slot * self.slot_bytes
 
-    def _copy_host_to_vram(self, src_u8: np.ndarray, vram_slot: int) -> None:
+    def _sync_pending_d2h(self) -> None:
+        if self._d2h_stream is not None and (self._pending_d2h_vram or self._pending_d2h_ram):
+            self._d2h_stream.synchronize()
+            self._pending_d2h_vram.clear()
+            self._pending_d2h_ram.clear()
+
+    def _copy_host_to_vram(self, src_u8: np.ndarray, vram_slot: int, *, ram_slot: int | None = None) -> None:
         if self._use_torch_cuda:
             assert self._vram_torch is not None and self._copy_stream is not None
-            host_t = torch.from_numpy(src_u8)
+            host_t = (
+                self._ram_torch[ram_slot]
+                if (ram_slot is not None and self._ram_torch is not None)
+                else torch.from_numpy(src_u8)
+            )
             with torch.cuda.stream(self._copy_stream):
                 self._vram_torch[vram_slot].copy_(host_t, non_blocking=True)
         else:
@@ -278,6 +324,49 @@ class TieredExpertCache:
         # Load top `ram_slots` into RAM, and top `vram_slots` into VRAM (inclusive)
         top_ram = ranked[: self.config.ram_slots]
         top_vram = ranked[: self.config.vram_slots]
+
+        if self._direct_vram:
+            assert self._vram_torch is not None and self._nvme_stream is not None
+            # Stream top_vram straight from raw NVMe into V100 VRAM in one slab batch (~3.5 GB/s)
+            vram_keys = [k for k, _ in top_vram]
+            vram_ptrs = [self._vram_slot_ptr(i) for i in range(len(vram_keys))]
+            self.store.read_experts_direct_vram(
+                vram_keys, vram_ptrs, cuda_stream=self._nvme_stream.cuda_stream, sync=True
+            )
+            for v_idx, key in enumerate(vram_keys):
+                self._vram_map[key] = v_idx
+                self._vram_owner[v_idx] = key
+
+            # Populate Tier 1 Pinned RAM: copy overlapping VRAM entries via D2H (~11.5 GB/s),
+            # and stream the remaining warm entries from NVMe via a small reusable VRAM staging chunk.
+            if top_ram and self._ram_torch is not None:
+                rem_ram: list[tuple[int, ExpertKey]] = []
+                for r_idx, (key, _) in enumerate(top_ram):
+                    if key in self._vram_map:
+                        self._ram_torch[r_idx].copy_(self._vram_torch[self._vram_map[key]], non_blocking=False)
+                        self._ram_map[key] = r_idx
+                        self._ram_owner[r_idx] = key
+                    else:
+                        rem_ram.append((r_idx, key))
+                if rem_ram:
+                    batch_cap = min(64, len(rem_ram))
+                    tmp_vram = torch.empty((batch_cap, self.slot_bytes), dtype=torch.uint8, device="cuda")
+                    for start in range(0, len(rem_ram), batch_cap):
+                        chunk = rem_ram[start : start + batch_cap]
+                        c_keys = [k for _, k in chunk]
+                        c_ptrs = [int(tmp_vram[j].data_ptr()) for j in range(len(chunk))]
+                        self.store.read_experts_direct_vram(
+                            c_keys, c_ptrs, cuda_stream=self._nvme_stream.cuda_stream, sync=True
+                        )
+                        for j, (r_idx, key) in enumerate(chunk):
+                            self._ram_torch[r_idx].copy_(tmp_vram[j], non_blocking=False)
+                            self._ram_map[key] = r_idx
+                            self._ram_owner[r_idx] = key
+                    del tmp_vram
+            torch.cuda.synchronize()
+            self.store.reset_stats()
+            self.stats = TierStats()
+            return
 
         tag = self._next_io_tag
         self._next_io_tag += 1
@@ -399,6 +488,9 @@ class TieredExpertCache:
         prefetched_hits: list[tuple[ExpertKey, int, str, int]] = []
         nvme_misses: list[ExpertKey] = []
 
+        if self._direct_vram:
+            return self._prepare_layer_direct_vram(layer_id, unique_ids, t0)
+
         # Pass 1: Pin all VRAM hits immediately so nothing in this batch gets evicted
         for eid in unique_ids:
             key = (layer_id, eid)
@@ -519,6 +611,105 @@ class TieredExpertCache:
         self.stats.total_prepare_ns += time.perf_counter_ns() - t0
         return slot_map
 
+    def _prepare_layer_direct_vram(
+        self, layer_id: int, unique_ids: list[int], t0: int
+    ) -> dict[int, int]:
+        """Direct GPU-NVMe fast path via MFlashKV-sm70 sliding-window slab streaming."""
+        assert self._vram_torch is not None and self._nvme_stream is not None
+        assert self._copy_stream is not None and self._d2h_stream is not None
+
+        slot_map: dict[int, int] = {}
+        pinned_vram: set[int] = set()
+        pinned_ram: set[int] = set()
+
+        ram_hits: list[tuple[ExpertKey, int]] = []
+        nvme_misses: list[ExpertKey] = []
+
+        # Pass 1: Pin VRAM hits and classify RAM hits vs cold NVMe misses
+        for eid in unique_ids:
+            key = (layer_id, eid)
+            if key in self._vram_map:
+                vslot = self._vram_map[key]
+                slot_map[eid] = vslot
+                pinned_vram.add(vslot)
+                self.stats.vram_hits += 1
+            elif key in self._ram_map:
+                rslot = self._ram_map[key]
+                ram_hits.append((key, rslot))
+                pinned_ram.add(rslot)
+                self.stats.ram_hits += 1
+            else:
+                nvme_misses.append(key)
+                self.stats.nvme_misses += 1
+                self.stats.nvme_bytes += self.slot_bytes
+
+        # If any RAM hit has an in-flight async D2H warm admission, finish it before H2D.
+        if any(rslot in self._pending_d2h_ram for _, rslot in ram_hits):
+            self._sync_pending_d2h()
+
+        # Pass 2: Allocate VRAM victim slots for cold NVMe misses and launch ONE direct
+        # MFlashKV-sm70 slab batch straight from raw NVMe into V100 VRAM on _nvme_stream!
+        miss_allocs: list[tuple[ExpertKey, int]] = []
+        if nvme_misses:
+            miss_ptrs: list[int] = []
+            for key in nvme_misses:
+                vslot = self._pick_vram_victim(pinned_vram)
+                if vslot in self._pending_d2h_vram:
+                    self._sync_pending_d2h()
+                pinned_vram.add(vslot)
+                miss_allocs.append((key, vslot))
+                miss_ptrs.append(self._vram_slot_ptr(vslot))
+            self.store.read_experts_direct_vram(
+                nvme_misses,
+                miss_ptrs,
+                cuda_stream=self._nvme_stream.cuda_stream,
+                sync=False,
+            )
+
+        # Pass 3: Overlapped with NVMe->VRAM, stream Tier 1 Pinned RAM hits on _copy_stream
+        for key, rslot in ram_hits:
+            assert self._ram_np is not None
+            vslot = self._pick_vram_victim(pinned_vram)
+            if vslot in self._pending_d2h_vram:
+                self._sync_pending_d2h()
+            pinned_vram.add(vslot)
+            self._copy_host_to_vram(self._ram_np[rslot], vslot, ram_slot=rslot)
+            self._vram_map[key] = vslot
+            self._vram_owner[vslot] = key
+            slot_map[key[1]] = vslot
+
+        # Pass 4: Synchronize direct NVMe->VRAM + Pinned RAM->VRAM transfers
+        if miss_allocs:
+            self.store.sync_direct_vram(cuda_stream=self._nvme_stream.cuda_stream)
+            for key, vslot in miss_allocs:
+                self._vram_map[key] = vslot
+                self._vram_owner[vslot] = key
+                slot_map[key[1]] = vslot
+
+        self._sync_h2d()
+
+        # Pass 5: Non-blocking async warm admission (VRAM -> Pinned RAM on _d2h_stream)
+        # for cold experts that pass scan-resistant frequency admission.
+        if miss_allocs and self._ram_torch is not None:
+            for key, vslot in miss_allocs:
+                rslot = self._try_allocate_ram_slot(key, pinned_ram)
+                if rslot is None:
+                    continue
+                if rslot in self._pending_d2h_ram:
+                    self._sync_pending_d2h()
+                pinned_ram.add(rslot)
+                self._d2h_stream.wait_stream(self._nvme_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    self._ram_torch[rslot].copy_(self._vram_torch[vslot], non_blocking=True)
+                self._pending_d2h_ram.add(rslot)
+                self._pending_d2h_vram.add(vslot)
+                self._ram_map[key] = rslot
+                self._ram_owner[rslot] = key
+                self.stats.d2h_bytes += self.slot_bytes
+
+        self.stats.total_prepare_ns += time.perf_counter_ns() - t0
+        return slot_map
+
     def get_vram_expert_views(self, vram_slot: int) -> dict[str, np.ndarray]:
         """Return zero-copy NumPy tensor views for a VRAM-resident expert slot (CPU test path)."""
         if self._vram_np is None:
@@ -545,6 +736,7 @@ class TieredExpertCache:
         return self.stats
 
     def close(self) -> None:
+        self._sync_pending_d2h()
         if self._inflight_prefetches:
             self.store.wait_tag(0)
             self._inflight_prefetches.clear()
@@ -554,6 +746,7 @@ class TieredExpertCache:
         if self._ram_buf is not None:
             self._ram_buf.close()
             self._ram_buf = None
+        self._ram_torch = None
         if self._staging_buf is not None:
             self._staging_buf.close()
             self._staging_buf = None
