@@ -41,6 +41,32 @@ int mflashkv_bridge_write_host(void* handle, uint64_t first_block, uint32_t bloc
 int mflashkv_bridge_get_stats(void* handle, MFlashKVStats* out);
 void mflashkv_bridge_reset_stats(void* handle);
 
+typedef struct MFlashKVGatherStats {
+    uint64_t calls;
+    uint64_t rows_requested;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t nvme_blocks_read;
+    uint64_t total_gather_ns;
+    uint64_t total_nvme_ns;
+    uint64_t cache_slots;
+    uint64_t cache_filled;
+} MFlashKVGatherStats;
+
+/* Configure an optional 2-way set-associative host-RAM 4 KiB block cache
+ * (cache_mib == 0 disables caching and sends every miss to raw NVMe). */
+int mflashkv_bridge_configure_block_cache(void* handle, uint64_t cache_mib);
+
+/* Gather num_rows fixed-size rows packed rows_per_block per 4 KiB NVMe block
+ * starting at base_lba directly into host buffer out_rows. */
+int mflashkv_bridge_gather_rows(void* handle, const int64_t* row_ids,
+                                uint32_t num_rows, uint32_t row_bytes,
+                                uint32_t rows_per_block, uint64_t base_lba,
+                                uint8_t* out_rows);
+
+int mflashkv_bridge_get_gather_stats(void* handle, MFlashKVGatherStats* out);
+void mflashkv_bridge_reset_gather_stats(void* handle);
+
 #ifdef __cplusplus
 }
 #endif
