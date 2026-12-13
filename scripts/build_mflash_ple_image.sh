@@ -172,6 +172,48 @@ s = s.replace(old_finalize, new_finalize, 1)
 p.write_text(s)
 py_compile.compile(str(p), doraise=True)
 print("Successfully patched", p)
+
+# 6. Guard HC workspace reservation when PLE offload worker builds on meta device
+# without a GPU WorkspaceManager (needed on revlane/hmx8 images that lack ple1).
+hc_p = root / "models" / "qwen4_exp" / "nvidia" / "sm70_fp16_hc.py"
+if hc_p.exists():
+    hc_s = hc_p.read_text()
+    if "is_workspace_manager_initialized" not in hc_s:
+        old_imp = "from vllm.v1.worker.workspace import current_workspace_manager"
+        new_imp = (
+            "from vllm.v1.worker.workspace import (\n"
+            "    current_workspace_manager,\n"
+            "    is_workspace_manager_initialized,\n"
+            ")"
+        )
+        assert hc_s.count(old_imp) == 1, "patch_ple: workspace import not found uniquely"
+        hc_s = hc_s.replace(old_imp, new_imp, 1)
+
+        patched_guard = False
+        for max_rows_sym in ("_qwen38_chain_max_rows", "_QWEN38_HC_BATCH_MAX_ROWS"):
+            old_blk = (
+                "    if qwen4_batch:\n"
+                "        _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)\n"
+                "    if qwen38_batch:\n"
+                f"        _qwen38_batch_hc_workspace({max_rows_sym})\n"
+            )
+            if hc_s.count(old_blk) == 1:
+                new_blk = (
+                    "    if is_workspace_manager_initialized():\n"
+                    "        if qwen4_batch:\n"
+                    "            _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)\n"
+                    "        if qwen38_batch:\n"
+                    f"            _qwen38_batch_hc_workspace({max_rows_sym})\n"
+                )
+                hc_s = hc_s.replace(old_blk, new_blk, 1)
+                patched_guard = True
+                break
+        assert patched_guard, "patch_ple: HC workspace reservation block not found"
+        hc_p.write_text(hc_s)
+        py_compile.compile(str(hc_p), doraise=True)
+        print("Successfully patched WorkspaceManager guard in", hc_p)
+    else:
+        print("WorkspaceManager guard already present in", hc_p)
 PY
 
 cat > "$TMP_CTX/Dockerfile" <<DOCKERFILE
