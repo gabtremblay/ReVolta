@@ -608,11 +608,10 @@ def pack_ple_checkpoint_to_mflashkv(
 
         # Streaming carry-over buffer (at most rows_per_block - 1 rows)
         carry = np.empty((0, row_bytes), dtype=np.uint8)
-        stage_blocks = np.zeros((chunk_blocks_write, BLOCK_BYTES), dtype=np.uint8)
         used_bytes = rows_per_block * row_bytes
-        stage_rows_view = stage_blocks[:, :used_bytes].reshape(
-            chunk_blocks_write * rows_per_block, row_bytes
-        )
+        stage_cap_rows = chunk_blocks_write * rows_per_block
+        stage_rows = np.empty((stage_cap_rows, row_bytes), dtype=np.uint8)
+        stage_blocks = np.zeros((chunk_blocks_write, BLOCK_BYTES), dtype=np.uint8)
         stage_row_pos = 0
         next_lba = DATA_BASE_LBA
         t0 = time.perf_counter()
@@ -622,6 +621,9 @@ def pack_ple_checkpoint_to_mflashkv(
             nonlocal next_lba, blocks_written
             if n_blocks <= 0:
                 return
+            stage_blocks[:n_blocks, :used_bytes] = stage_rows[
+                : n_blocks * rows_per_block
+            ].reshape(n_blocks, used_bytes)
             rc = store._lib.mflashkv_bridge_write_host(
                 store._handle,
                 ctypes.c_uint64(next_lba),
@@ -636,7 +638,6 @@ def pack_ple_checkpoint_to_mflashkv(
             next_lba += n_blocks
             blocks_written += n_blocks
 
-        stage_cap_rows = chunk_blocks_write * rows_per_block
         read_chunk_rows = 262144  # ~40 MiB per disk read
 
         for e in entries:
@@ -658,7 +659,7 @@ def pack_ple_checkpoint_to_mflashkv(
                     while pos < n_arr:
                         space = stage_cap_rows - stage_row_pos
                         n_copy = min(space, n_arr - pos)
-                        stage_rows_view[stage_row_pos : stage_row_pos + n_copy] = arr[
+                        stage_rows[stage_row_pos : stage_row_pos + n_copy] = arr[
                             pos : pos + n_copy
                         ]
                         stage_row_pos += n_copy
@@ -682,7 +683,7 @@ def pack_ple_checkpoint_to_mflashkv(
             rem_blocks = (stage_row_pos + rows_per_block - 1) // rows_per_block
             rem_padded_rows = rem_blocks * rows_per_block
             if rem_padded_rows > stage_row_pos:
-                stage_rows_view[stage_row_pos:rem_padded_rows].fill(0)
+                stage_rows[stage_row_pos:rem_padded_rows].fill(0)
             flush_stage(rem_blocks)
             stage_row_pos = 0
 
