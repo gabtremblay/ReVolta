@@ -774,6 +774,11 @@ class MoERunner(MoERunnerInterface):
                 self.layer_name,
             )
 
+            tiered_adapter = getattr(layer, "_tiered_moe_adapter", None)
+            if tiered_adapter is not None:
+                layer_idx = _sm70_extract_moe_layer_idx(self.layer_name)
+                _, topk_ids = tiered_adapter.on_before_moe_apply(layer_idx, topk_ids)
+
             # Passing shared_experts_input in case SharedExpertsOrder is
             # MK_INTERNAL_OVERLAPPED.
             fused_out = self._quant_method.apply(
