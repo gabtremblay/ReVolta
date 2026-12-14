@@ -205,6 +205,53 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         params_dtype = torch.float8_e4m3fn
         block_n, block_k = self.weight_block_size
 
+        layer_name = getattr(layer, "layer_name", "")
+        if (
+            os.environ.get("VLLM_MOE_MFLASHKV", "0") == "1"
+            and not layer_name.startswith("mtp.")
+        ):
+            from vllm.model_executor.offloader.mflash_fp8_moe import (
+                mflash_noop_weight_loader,
+            )
+
+            layer.sm70_fp8_fused_decode = False
+            layer._mflash_moe_enabled = True
+            layer._mflash_orig_local_num_experts = num_experts
+            layer._mflash_hidden_size = hidden_size
+            layer._mflash_intermediate_size = intermediate_size_per_partition
+
+            noop_attrs = dict(extra_weight_attrs)
+            noop_attrs["packed_expert_loader"] = mflash_noop_weight_loader
+
+            w13_weight = Parameter(
+                torch.empty(0, dtype=params_dtype), requires_grad=False
+            )
+            layer.register_parameter("w13_weight", w13_weight)
+            set_weight_attrs(w13_weight, noop_attrs)
+
+            w2_weight = Parameter(
+                torch.empty(0, dtype=params_dtype), requires_grad=False
+            )
+            layer.register_parameter("w2_weight", w2_weight)
+            set_weight_attrs(w2_weight, noop_attrs)
+
+            scale_attrs = dict(noop_attrs)
+            scale_attrs["quant_method"] = FusedMoeWeightScaleSupported.BLOCK.value
+            w13_scale = Parameter(
+                torch.empty(0, dtype=torch.float32), requires_grad=False
+            )
+            w2_scale = Parameter(
+                torch.empty(0, dtype=torch.float32), requires_grad=False
+            )
+            layer.register_parameter("w13_weight_scale_inv", w13_scale)
+            layer.register_parameter("w2_weight_scale_inv", w2_scale)
+            set_weight_attrs(w13_scale, scale_attrs)
+            set_weight_attrs(w2_scale, scale_attrs)
+
+            layer.w13_input_scale = None
+            layer.w2_input_scale = None
+            return
+
         w13_weight = Parameter(
             torch.empty(
                 num_experts,
@@ -259,6 +306,14 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if getattr(layer, "_mflash_moe_enabled", False):
+            from vllm.model_executor.offloader.mflash_fp8_moe import (
+                process_weights_mflash_fp8_moe,
+            )
+
+            process_weights_mflash_fp8_moe(self, layer)
+            return
+
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         w13_scale = layer.w13_weight_scale_inv.float()
@@ -1069,6 +1124,35 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
+        cache = getattr(layer, "_mflash_moe_cache", None)
+        if cache is not None:
+            return cache.apply(
+                self,
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                shared_experts,
+                shared_experts_input,
+            )
+        return self._apply_native(
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+        )
+
+    def _apply_native(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
         del shared_experts, shared_experts_input
         if layer.apply_router_weight_on_input:
             raise NotImplementedError(
@@ -1149,13 +1233,18 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             topk_ids_i32.copy_(topk_ids, non_blocking=True)
         if (
             num_tokens == 1
+            and layer.expert_map is None
             and layer.sm70_fp8_moe_batched_gemm
             and _legacy_single_token_compact_enabled()
         ):
             return self._apply_legacy_single_token_compact(
                 layer, x, topk_weights, topk_ids_i32, buffers, top_k, output
             )
-        if num_tokens == 1 and not layer.sm70_fp8_moe_batched_gemm:
+        if (
+            num_tokens == 1
+            and layer.expert_map is None
+            and not layer.sm70_fp8_moe_batched_gemm
+        ):
             use_compact_w13 = _single_token_compact_w13_enabled()
             use_indexed_w13 = (
                 not use_compact_w13 and _single_token_indexed_w13_enabled()

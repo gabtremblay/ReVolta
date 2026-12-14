@@ -1164,6 +1164,16 @@ class CompilationConfig:
                     self.splitting_ops.append("vllm::unified_kv_cache_update")
                     self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
 
+                import os as _os
+
+                if _os.environ.get("VLLM_MOE_MFLASHKV", "0") == "1":
+                    for _moe_op in (
+                        "vllm::moe_forward",
+                        "vllm::moe_forward_shared",
+                    ):
+                        if _moe_op not in self.splitting_ops:
+                            self.splitting_ops.append(_moe_op)
+
             elif len(self.splitting_ops) == 0:
                 if (
                     self.cudagraph_mode == CUDAGraphMode.PIECEWISE

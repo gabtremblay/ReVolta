@@ -12,14 +12,17 @@ REPO_DIR=${3:-$HOME/Work/ReVolta-mflash}
 
 BRIDGE_SO="$REPO_DIR/csrc/mflash_moe_io/libmflashkv_bridge.so"
 PLE_PY="$REPO_DIR/vllm/model_executor/offloader/mflash_ple.py"
+MOE_PY="$REPO_DIR/vllm/model_executor/offloader/mflash_fp8_moe.py"
 
 [ -f "$BRIDGE_SO" ] || { echo "Missing $BRIDGE_SO" >&2; exit 1; }
 [ -f "$PLE_PY" ] || { echo "Missing $PLE_PY" >&2; exit 1; }
+[ -f "$MOE_PY" ] || { echo "Missing $MOE_PY" >&2; exit 1; }
 
 TMP_CTX=$(mktemp -d)
 trap 'rm -rf "$TMP_CTX"' EXIT
 cp "$BRIDGE_SO" "$TMP_CTX/libmflashkv_bridge.so"
 cp "$PLE_PY" "$TMP_CTX/mflash_ple.py"
+cp "$MOE_PY" "$TMP_CTX/mflash_fp8_moe.py"
 
 cat > "$TMP_CTX/patch_ple.py" <<'PY'
 import pathlib
@@ -35,6 +38,8 @@ if not init_file.exists():
     init_file.write_text("# MFlashKV offloader namespace\n")
 shutil.copy2("/tmp/mflash_ple.py", offloader_dir / "mflash_ple.py")
 py_compile.compile(str(offloader_dir / "mflash_ple.py"), doraise=True)
+shutil.copy2("/tmp/mflash_fp8_moe.py", offloader_dir / "mflash_fp8_moe.py")
+py_compile.compile(str(offloader_dir / "mflash_fp8_moe.py"), doraise=True)
 
 p = root / "models" / "qwen4_exp" / "nvidia" / "ple_layer.py"
 s = p.read_text()
@@ -214,15 +219,201 @@ if hc_p.exists():
         print("Successfully patched WorkspaceManager guard in", hc_p)
     else:
         print("WorkspaceManager guard already present in", hc_p)
+
+# 7. Patch Fp8SM70MoEMethod for MFlashKV 3-tier FP8 MoE offload (gated on VLLM_MOE_MFLASHKV=1)
+fp8_p = root / "model_executor" / "layers" / "quantization" / "fp8_sm70_moe.py"
+fp8_s = fp8_p.read_text()
+if "VLLM_MOE_MFLASHKV" not in fp8_s:
+    old_cw = """        params_dtype = torch.float8_e4m3fn
+        block_n, block_k = self.weight_block_size
+
+        w13_weight = Parameter("""
+    new_cw = """        params_dtype = torch.float8_e4m3fn
+        block_n, block_k = self.weight_block_size
+
+        layer_name = getattr(layer, "layer_name", "")
+        if (
+            os.environ.get("VLLM_MOE_MFLASHKV", "0") == "1"
+            and not layer_name.startswith("mtp.")
+        ):
+            from vllm.model_executor.offloader.mflash_fp8_moe import (
+                mflash_noop_weight_loader,
+            )
+
+            layer.sm70_fp8_fused_decode = False
+            layer._mflash_moe_enabled = True
+            layer._mflash_orig_local_num_experts = num_experts
+            layer._mflash_hidden_size = hidden_size
+            layer._mflash_intermediate_size = intermediate_size_per_partition
+
+            noop_attrs = dict(extra_weight_attrs)
+            noop_attrs["packed_expert_loader"] = mflash_noop_weight_loader
+
+            w13_weight = Parameter(
+                torch.empty(0, dtype=params_dtype), requires_grad=False
+            )
+            layer.register_parameter("w13_weight", w13_weight)
+            set_weight_attrs(w13_weight, noop_attrs)
+
+            w2_weight = Parameter(
+                torch.empty(0, dtype=params_dtype), requires_grad=False
+            )
+            layer.register_parameter("w2_weight", w2_weight)
+            set_weight_attrs(w2_weight, noop_attrs)
+
+            scale_attrs = dict(noop_attrs)
+            scale_attrs["quant_method"] = FusedMoeWeightScaleSupported.BLOCK.value
+            w13_scale = Parameter(
+                torch.empty(0, dtype=torch.float32), requires_grad=False
+            )
+            w2_scale = Parameter(
+                torch.empty(0, dtype=torch.float32), requires_grad=False
+            )
+            layer.register_parameter("w13_weight_scale_inv", w13_scale)
+            layer.register_parameter("w2_weight_scale_inv", w2_scale)
+            set_weight_attrs(w13_scale, scale_attrs)
+            set_weight_attrs(w2_scale, scale_attrs)
+
+            layer.w13_input_scale = None
+            layer.w2_input_scale = None
+            return
+
+        w13_weight = Parameter("""
+    assert fp8_s.count(old_cw) == 1, "patch_fp8_moe: old_cw not found uniquely"
+    fp8_s = fp8_s.replace(old_cw, new_cw, 1)
+
+    old_pw = """    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        w13 = layer.w13_weight"""
+    new_pw = """    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if getattr(layer, "_mflash_moe_enabled", False):
+            from vllm.model_executor.offloader.mflash_fp8_moe import (
+                process_weights_mflash_fp8_moe,
+            )
+
+            process_weights_mflash_fp8_moe(self, layer)
+            return
+
+        w13 = layer.w13_weight"""
+    assert fp8_s.count(old_pw) == 1, "patch_fp8_moe: old_pw not found uniquely"
+    fp8_s = fp8_s.replace(old_pw, new_pw, 1)
+
+    old_ap = """    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:"""
+    new_ap = """    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        cache = getattr(layer, "_mflash_moe_cache", None)
+        if cache is not None:
+            return cache.apply(
+                self,
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                shared_experts,
+                shared_experts_input,
+            )
+        return self._apply_native(
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+        )
+
+    def _apply_native(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:"""
+    assert fp8_s.count(old_ap) == 1, "patch_fp8_moe: old_ap not found uniquely"
+    fp8_s = fp8_s.replace(old_ap, new_ap, 1)
+
+    old_st = """        if (
+            num_tokens == 1
+            and layer.sm70_fp8_moe_batched_gemm
+            and _legacy_single_token_compact_enabled()
+        ):
+            return self._apply_legacy_single_token_compact(
+                layer, x, topk_weights, topk_ids_i32, buffers, top_k, output
+            )
+        if num_tokens == 1 and not layer.sm70_fp8_moe_batched_gemm:"""
+    new_st = """        if (
+            num_tokens == 1
+            and layer.expert_map is None
+            and layer.sm70_fp8_moe_batched_gemm
+            and _legacy_single_token_compact_enabled()
+        ):
+            return self._apply_legacy_single_token_compact(
+                layer, x, topk_weights, topk_ids_i32, buffers, top_k, output
+            )
+        if (
+            num_tokens == 1
+            and layer.expert_map is None
+            and not layer.sm70_fp8_moe_batched_gemm
+        ):"""
+    assert fp8_s.count(old_st) == 1, "patch_fp8_moe: old_st not found uniquely"
+    fp8_s = fp8_s.replace(old_st, new_st, 1)
+
+    fp8_p.write_text(fp8_s)
+    py_compile.compile(str(fp8_p), doraise=True)
+    print("Successfully patched MFlashKV FP8 MoE in", fp8_p)
+else:
+    print("MFlashKV FP8 MoE already present in", fp8_p)
+
+# 8. Auto-split around vllm::moe_forward(_shared) in PIECEWISE mode when VLLM_MOE_MFLASHKV=1
+comp_p = root / "config" / "compilation.py"
+comp_s = comp_p.read_text()
+if "VLLM_MOE_MFLASHKV" not in comp_s:
+    old_sp = """                    self.splitting_ops.append("vllm::unified_kv_cache_update")
+                    self.splitting_ops.append("vllm::unified_mla_kv_cache_update")"""
+    new_sp = """                    self.splitting_ops.append("vllm::unified_kv_cache_update")
+                    self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
+
+                import os as _os
+
+                if _os.environ.get("VLLM_MOE_MFLASHKV", "0") == "1":
+                    for _moe_op in (
+                        "vllm::moe_forward",
+                        "vllm::moe_forward_shared",
+                    ):
+                        if _moe_op not in self.splitting_ops:
+                            self.splitting_ops.append(_moe_op)"""
+    assert comp_s.count(old_sp) == 1, "patch_fp8_moe: old_sp not found uniquely"
+    comp_s = comp_s.replace(old_sp, new_sp, 1)
+    comp_p.write_text(comp_s)
+    py_compile.compile(str(comp_p), doraise=True)
+    print("Successfully patched PIECEWISE MoE splitting_ops in", comp_p)
+else:
+    print("PIECEWISE MoE splitting_ops already present in", comp_p)
 PY
 
 cat > "$TMP_CTX/Dockerfile" <<DOCKERFILE
 FROM $SRC_IMAGE
 COPY libmflashkv_bridge.so /usr/local/lib/libmflashkv_bridge.so
 COPY mflash_ple.py /tmp/mflash_ple.py
+COPY mflash_fp8_moe.py /tmp/mflash_fp8_moe.py
 COPY patch_ple.py /tmp/patch_ple.py
-RUN ldconfig && python3 /tmp/patch_ple.py && rm -f /tmp/mflash_ple.py /tmp/patch_ple.py
-LABEL local.revolta.mflashkv="ple-v1"
+RUN ldconfig && python3 /tmp/patch_ple.py && rm -f /tmp/mflash_ple.py /tmp/mflash_fp8_moe.py /tmp/patch_ple.py
+LABEL local.revolta.mflashkv="ple-v1+fp8-moe-v1"
 DOCKERFILE
 
 docker build -t "$DST_IMAGE" "$TMP_CTX"
