@@ -1330,6 +1330,11 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         self._disk_shard_arrays: list[np.ndarray] = []
         self._disk_shard_pointers: list[int] = []
         self._disk_mapped_paths: set[str] = set()
+        self._mflashkv_ple = None
+        self._use_mflashkv = bool(
+            self._file_backed_shards and os.environ.get("VLLM_PLE_MFLASHKV", "0") == "1"
+        )
+        self._mflashkv_seen_shards: set[int] = set()
         runtime = get_current_vllm_config_or_none()
         tuning = runtime.kernel_config.sm70_ple_tuning if runtime is not None else None
         self._sm70_ple_ngram = Sm70PLENgramCapability(tuning or Sm70PleTuningConfig())
@@ -1809,6 +1814,8 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         configured. Shared by the whole-table disk lane and by the cascade's
         disk tier.
         """
+        if self._mflashkv_ple is not None:
+            return self._mflashkv_ple.gather_rows(flat_ids)
         if any(shard is None for shard in self._disk_shards):
             raise RuntimeError("PLE disk lookup started before every shard was loaded")
         shard_size = self._disk_shard_size
@@ -1894,8 +1901,14 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         flat_ids = ngram_ids.reshape(-1).numpy()
         if flat_ids.size == 0:
             return
-        rows = self._gather_mapped_rows(flat_ids)
-        output.view(torch.uint8).reshape(-1, self.head_dim).numpy()[:] = rows
+        if self._mflashkv_ple is not None:
+            self._mflashkv_ple.gather_rows_into(
+                flat_ids,
+                output.view(torch.uint8).reshape(-1, self.head_dim).numpy(),
+            )
+        else:
+            rows = self._gather_mapped_rows(flat_ids)
+            output.view(torch.uint8).reshape(-1, self.head_dim).numpy()[:] = rows
         if profile:
             faults_after = resource.getrusage(resource.RUSAGE_SELF)
             logger.info(
@@ -2087,9 +2100,12 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                             "PLE disk shard dtype mismatch: expected "
                             f"{embedding.weight.dtype}, got {loaded_weight.dtype}"
                         )
-                    mapped_path = _advise_random_file_access(loaded_weight)
-                    self._disk_shards[shard_index] = loaded_weight
-                    self._disk_mapped_paths.add(mapped_path)
+                    if self._use_mflashkv:
+                        self._mflashkv_seen_shards.add(shard_index)
+                    else:
+                        mapped_path = _advise_random_file_access(loaded_weight)
+                        self._disk_shards[shard_index] = loaded_weight
+                        self._disk_mapped_paths.add(mapped_path)
                     # The mapped shard is this table's storage: count its rows
                     # for the post-load coverage check like a resident copy.
                     if embedding.weight.dtype == torch.float8_e4m3fn:
@@ -2135,7 +2151,23 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 continue
             regular_weights.append((name, loaded_weight))
 
-        if file_backed:
+        if file_backed and self._use_mflashkv:
+            missing_shards = [
+                index
+                for index in range(self.split_ngram_parts)
+                if index not in self._mflashkv_seen_shards
+            ]
+            if missing_shards:
+                raise RuntimeError(
+                    f"PLE MFlashKV offload did not see checkpoint shards: {missing_shards}"
+                )
+            from vllm.model_executor.offloader.mflash_ple import MFlashKVPLEStore
+
+            self._mflashkv_ple = MFlashKVPLEStore.from_env_and_verify(
+                expected_total_rows=self.ngram_embedding.org_vocab_size,
+                expected_row_bytes=self.head_dim,
+            )
+        elif file_backed:
             missing_shards = [
                 index for index, shard in enumerate(self._disk_shards) if shard is None
             ]

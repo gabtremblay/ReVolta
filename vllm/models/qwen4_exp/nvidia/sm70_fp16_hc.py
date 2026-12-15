@@ -20,7 +20,10 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from .sm70_fp16_gemv import (
     Qwen38SM70FP16LinearMethod,
@@ -1229,10 +1232,11 @@ def enable_qwen38_sm70_fp16_fused_hc(
             layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
         qwen38_batch |= dim == _HC_DIM and concurrent_batch and not ll_enabled
 
-    if qwen4_batch:
-        _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)
-    if qwen38_batch:
-        _qwen38_batch_hc_workspace(_qwen38_chain_max_rows)
+    if is_workspace_manager_initialized():
+        if qwen4_batch:
+            _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)
+        if qwen38_batch:
+            _qwen38_batch_hc_workspace(_qwen38_chain_max_rows)
 
     if enabled_count:
         logger.info_once(
